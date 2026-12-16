@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/zoosewu/LockMeWindow/compare/v0.5.2...v0.6.0) (2026-12-16)
+
+
+### Added
+
+* find running applications by name, icon and search ([99a735e](https://github.com/zoosewu/LockMeWindow/commit/99a735e47b05a8bcb92e12ba04501b2f827cbb5f))
+
 ## [0.5.2](https://github.com/zoosewu/LockMeWindow/compare/v0.5.1...v0.5.2) (2026-09-18)
 
 
