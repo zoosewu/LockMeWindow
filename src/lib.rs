@@ -88,6 +88,16 @@ fn normalize_name(value: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
+/// Whether every whitespace-separated term of `query` appears, ignoring case, in
+/// at least one of `fields`. An empty query matches everything.
+pub fn matches_search(query: &str, fields: &[&str]) -> bool {
+    let fields: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|term| fields.iter().any(|field| field.contains(term)))
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Settings {
     pub apps: Vec<ManagedApplication>,
@@ -603,6 +613,17 @@ mod tests {
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_matches_every_term_in_any_field() {
+        let fields = ["Google Chrome", "chrome.exe"];
+        assert!(matches_search("", &fields));
+        assert!(matches_search("  ", &fields));
+        assert!(matches_search("CHROME", &fields));
+        assert!(matches_search("goo .exe", &fields));
+        assert!(!matches_search("google firefox", &fields));
+        assert!(matches_search("遊戲", &["我的遊戲", "game.exe"]));
     }
 
     #[test]

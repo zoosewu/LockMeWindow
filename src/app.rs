@@ -1,11 +1,15 @@
 use crate::audio::AudioSessions;
 use crate::lock::{CursorLock, LockStatus};
-use crate::processes::{ProcessChoice, enumerate_processes, foreground_identity};
-use crate::{MainWindow, ManagedEntry, PromptKind, Tray};
+use crate::processes::{
+    ProcessChoice, enumerate_processes, file_icon, foreground_identity, product_name,
+};
+use crate::{MainWindow, ManagedEntry, PromptKind, RunningApp, Tray};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::{ComponentHandle, ModelRc, StandardListViewItem, Timer, TimerMode, VecModel};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -13,7 +17,7 @@ use std::time::Duration;
 use window_warden::{
     BackgroundMute, ConfigLocation, LOCATION_FILE_NAME, Language, LockTarget, MUTED_FILE_NAME,
     ManagedApplication, NamedEvent, Result, Settings, default_config_dir, load_muted_owners,
-    migrate_config, save_muted_owners, set_user_registry_string, startup_command,
+    matches_search, migrate_config, save_muted_owners, set_user_registry_string, startup_command,
     user_registry_dword,
 };
 use windows_sys::Win32::Foundation::HWND;
@@ -41,7 +45,12 @@ struct State {
     default_dir: PathBuf,
     lock: CursorLock,
     status: LockStatus,
-    running: Vec<ProcessChoice>,
+    running: Vec<Running>,
+    // Indices into `running` of the rows the search leaves in the list.
+    shown: Vec<usize>,
+    executables: HashMap<PathBuf, Executable>,
+    // The display name the editor filled in itself, which a later pick may replace.
+    suggested_name: Option<String>,
     editing: Option<usize>,
     pending_edit: Option<ManagedApplication>,
     pending_remove: Option<usize>,
@@ -67,6 +76,37 @@ impl State {
 }
 
 type Shared = Rc<RefCell<State>>;
+
+struct Running {
+    choice: ProcessChoice,
+    name: String,
+    icon: Image,
+}
+
+// What an executable file says about itself; read once per session.
+#[derive(Clone)]
+struct Executable {
+    product: Option<String>,
+    icon: Image,
+}
+
+impl Executable {
+    fn read(path: &Path) -> Self {
+        let icon = file_icon(path)
+            .map(|icon| {
+                Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                    &icon.rgba,
+                    icon.width,
+                    icon.height,
+                ))
+            })
+            .unwrap_or_default();
+        Self {
+            product: product_name(path),
+            icon,
+        }
+    }
+}
 
 thread_local! {
     static FOREGROUND_CHANGED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
@@ -110,6 +150,9 @@ pub fn run(start_minimized: bool, show_event: NamedEvent) -> Result<()> {
         lock: CursorLock::default(),
         status: LockStatus::Unlocked,
         running: Vec::new(),
+        shown: Vec::new(),
+        executables: HashMap::new(),
+        suggested_name: None,
         editing: None,
         pending_edit: None,
         pending_remove: None,
@@ -240,6 +283,13 @@ fn connect(ui: &MainWindow, state: &Shared) {
     on!(ui, state, on_edit_clicked, edit_clicked, row);
     on!(ui, state, on_remove_clicked, remove_clicked, row);
     on!(ui, state, on_running_selected, running_selected, index);
+    on!(
+        ui,
+        state,
+        on_running_search_edited,
+        running_search_edited,
+        text
+    );
     on!(ui, state, on_refresh_running, refresh_running_clicked);
     on!(ui, state, on_editor_saved, editor_saved);
     on!(ui, state, on_prompt_accepted, prompt_accepted, kind);
@@ -345,6 +395,8 @@ fn open_editor(ui: &MainWindow, state: &mut State, row: Option<usize>) {
     ui.set_editor_mute(app.is_some_and(|app| app.mute_in_background));
     ui.set_editor_editing(row.is_some());
     state.editing = row;
+    state.suggested_name = None;
+    ui.set_running_search("".into());
     refresh_running(ui, state);
     ui.set_editor_open(true);
 }
@@ -368,29 +420,113 @@ fn refresh_running_clicked(ui: &MainWindow, state: &Shared) {
 }
 
 fn refresh_running(ui: &MainWindow, state: &mut State) {
-    match unsafe { enumerate_processes() } {
-        Ok(running) => {
-            let items: Vec<StandardListViewItem> = running
-                .iter()
-                .map(|choice| StandardListViewItem::from(choice.label().as_str()))
-                .collect();
-            ui.set_running_apps(ModelRc::new(VecModel::from(items)));
-            ui.set_running_current(-1);
-            state.running = running;
+    let choices = match unsafe { enumerate_processes() } {
+        Ok(choices) => choices,
+        Err(error) => {
+            show_prompt(ui, PromptKind::RefreshFailed, &error.to_string());
+            return;
         }
-        Err(error) => show_prompt(ui, PromptKind::RefreshFailed, &error.to_string()),
+    };
+    let mut running: Vec<Running> = choices
+        .into_iter()
+        .map(|choice| {
+            let executable = choice.path().map(|path| {
+                state
+                    .executables
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| Executable::read(path))
+                    .clone()
+            });
+            let (product, icon) = executable
+                .map(|executable| (executable.product, executable.icon))
+                .unwrap_or_default();
+            let name = product
+                .or_else(|| {
+                    let title = choice.window_title().trim();
+                    (!title.is_empty()).then(|| title.to_string())
+                })
+                .unwrap_or_else(|| file_stem(choice.file_name()).to_string());
+            Running { choice, name, icon }
+        })
+        .collect();
+    running.sort_by_cached_key(|app| app.name.to_lowercase());
+    state.running = running;
+    ui.set_running_total(state.running.len() as i32);
+    show_running(ui, state);
+}
+
+fn file_stem(file_name: &str) -> &str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        &file_name[..file_name.len() - 4]
+    } else {
+        file_name
     }
 }
 
+// Fills the list with the applications that match the search, keeping the
+// one in the identity field selected.
+fn show_running(ui: &MainWindow, state: &mut State) {
+    let query = ui.get_running_search();
+    state.shown = state
+        .running
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| {
+            matches_search(
+                &query,
+                &[&app.name, app.choice.file_name(), app.choice.window_title()],
+            )
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let items: Vec<RunningApp> = state
+        .shown
+        .iter()
+        .map(|&index| {
+            let app = &state.running[index];
+            RunningApp {
+                name: app.name.as_str().into(),
+                file: app.choice.file_name().into(),
+                icon: app.icon.clone(),
+            }
+        })
+        .collect();
+    let identity = ui.get_editor_identity();
+    let current = state
+        .shown
+        .iter()
+        .position(|&index| {
+            state.running[index]
+                .choice
+                .identity()
+                .eq_ignore_ascii_case(identity.trim())
+        })
+        .map_or(-1, |position| position as i32);
+    ui.set_running_apps(ModelRc::new(VecModel::from(items)));
+    ui.set_running_current(current);
+}
+
+fn running_search_edited(ui: &MainWindow, state: &Shared, _text: slint::SharedString) {
+    show_running(ui, &mut state.borrow_mut());
+}
+
 fn running_selected(ui: &MainWindow, state: &Shared, index: i32) {
-    let Ok(state) = state.try_borrow() else {
+    let mut state = state.borrow_mut();
+    let Some(app) = usize::try_from(index)
+        .ok()
+        .and_then(|index| state.shown.get(index))
+        .map(|&index| &state.running[index])
+    else {
         return;
     };
-    if let Some(choice) = usize::try_from(index)
-        .ok()
-        .and_then(|index| state.running.get(index))
-    {
-        ui.set_editor_identity(choice.identity().into());
+    ui.set_editor_identity(app.choice.identity().into());
+    // Suggest the product name, but never replace a name the user typed.
+    let typed = ui.get_editor_name().trim().to_string();
+    if typed.is_empty() || state.suggested_name.as_deref() == Some(typed.as_str()) {
+        let name = app.name.clone();
+        ui.set_editor_name(name.as_str().into());
+        state.suggested_name = Some(name);
     }
 }
 

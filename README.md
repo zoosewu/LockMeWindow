@@ -17,7 +17,7 @@ Download `window-warden.exe` from the [latest release](https://github.com/zoosew
 ## Use
 
 1. Launch `window-warden.exe`.
-2. On the **Applications** tab, select **Add…** and pick a running application or enter its path or executable name. Optionally enter a display name to show instead of the path. Under **Features**, choose what WindowWarden does for it — one, both or neither:
+2. On the **Applications** tab, select **Add…** and pick a running application, or enter its path or executable name. Running applications are listed by product name with their icon and executable; type in the search box to filter them by name or file, use the arrow keys to move through the matches and press Enter to take the first one. Picking an application fills in its product name as the display name unless you have typed your own. Under **Features**, choose what WindowWarden does for it — one, both or neither:
    - **Lock cursor** keeps the cursor inside the **Application window** or on the **Monitor showing the application** while it is in the foreground.
    - **Mute in background** mutes the application whenever another window is in the foreground, and restores its sound when it comes back. A mute you set yourself in the volume mixer is left as it is.
 
