@@ -1,5 +1,7 @@
 # Changelog
 
+From v0.7.0 on, release notes are on [GitHub Releases](https://github.com/zoosewu/LockMeWindow/releases).
+
 ## [0.6.0](https://github.com/zoosewu/LockMeWindow/compare/v0.5.2...v0.6.0) (2026-12-16)
 
 

@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The tag is the version: v0.7.0 builds 0.7.0, v0.7.0-test.1 builds 0.7.0-test.1.
+      - name: Use the tag's version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+          cargo update --workspace
+          grep -m1 '^version' Cargo.toml
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: target/release/window-warden.exe
+          if-no-files-found: error
+
+  # Checksums, signature, latest.json, release notes and the release itself:
+  # https://github.com/zoosewu/zoo-release/blob/main/docs/RELEASE.md
+  release:
+    needs: build
+    uses: zoosewu/zoo-release/.github/workflows/release.yml@v1
+    with:
+      name: Window Warden
+      platforms: '{"windows-x86_64": "window-warden.exe"}'
+      notes-language: en
+      publish: false
+    secrets: inherit
