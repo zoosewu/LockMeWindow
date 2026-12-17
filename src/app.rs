@@ -3,6 +3,7 @@ use crate::lock::{CursorLock, LockStatus};
 use crate::processes::{
     ProcessChoice, enumerate_processes, file_icon, foreground_identity, product_name,
 };
+use crate::updater;
 use crate::{MainWindow, ManagedEntry, PromptKind, RunningApp, Tray};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
@@ -16,9 +17,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use window_warden::{
     BackgroundMute, ConfigLocation, LOCATION_FILE_NAME, Language, LockTarget, MUTED_FILE_NAME,
-    ManagedApplication, NamedEvent, Result, Settings, default_config_dir, load_muted_owners,
-    matches_search, migrate_config, save_muted_owners, set_user_registry_string, startup_command,
-    user_registry_dword,
+    ManagedApplication, NamedEvent, Result, Settings, UPDATE_FILE_NAME, default_config_dir,
+    load_muted_owners, matches_search, migrate_config, save_muted_owners, set_user_registry_string,
+    startup_command, user_registry_dword,
 };
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::INFINITE;
@@ -171,6 +172,7 @@ pub fn run(start_minimized: bool, show_event: NamedEvent) -> Result<()> {
         _ => {}
     }
     connect(&ui, &state);
+    let updater = updater::start(&ui, state.borrow().default_dir.join(UPDATE_FILE_NAME));
     reconcile_audio(&mut state.borrow_mut());
 
     let reconcile = {
@@ -210,6 +212,7 @@ pub fn run(start_minimized: bool, show_event: NamedEvent) -> Result<()> {
         ui.show()?;
     }
     slint::run_event_loop_until_quit()?;
+    updater::finish(&updater.borrow());
 
     let mut state = state.borrow_mut();
     state.lock.unlock();

@@ -1,0 +1,576 @@
+//! Checks for updates and installs them as zoo-release describes
+//! (docs/UPDATE.md and docs/UI.md in https://github.com/zoosewu/zoo-release).
+//! Network work runs on background threads that report back through a
+//! channel, which a timer drains on the UI thread.
+
+use crate::{MainWindow, ProjectCard, UpdateFailure, UpdatePhase, UpdateStatus};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use window_warden::net::{self, Fetched};
+use window_warden::projects::{ALL_PROJECTS_URL, PROJECTS_URL, Project, parse_projects};
+use window_warden::update::{
+    REPOSITORY, Unavailable, current_version, install_pending, installable, old_executable,
+    pending_executable,
+};
+use window_warden::{Language, load_update_state, open, save_update_state};
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use zoo_update::{
+    Availability, Manifest, UpdateState, Version, keys, manifest_url, release_page_url,
+};
+
+pub const UPDATED_ARG: &str = "--updated";
+/// The first automatic check waits this long after the start.
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
+/// How often to see whether an automatic check is due.
+const DUE_INTERVAL: Duration = Duration::from_secs(60);
+/// How often to pick up what the background threads found.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_MANIFEST: u64 = 1024 * 1024;
+const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
+const MAX_COVER: u64 = 8 * 1024 * 1024;
+/// Covers are shrunk to twice the size they are shown at.
+const COVER_SIZE: (u32, u32) = (256, 160);
+
+/// What a background thread found.
+enum Event {
+    /// `None` when no release has a `latest.json` yet.
+    Checked {
+        manual: bool,
+        result: Result<Option<Manifest>, String>,
+    },
+    Progress(f32),
+    /// The version now waiting next to the executable; `None` when cancelled.
+    Downloaded(Result<Option<Version>, Failure>),
+    /// The release has nothing for this platform: send the user to its page.
+    NoDownload(Option<Version>),
+    Projects(Vec<(Project, Option<SharedPixelBuffer<Rgba8Pixel>>)>),
+    ProjectsFailed,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Signature,
+    Network,
+    Other(String),
+}
+
+impl Failure {
+    fn other(error: impl ToString) -> Self {
+        Failure::Other(error.to_string())
+    }
+}
+
+pub struct Updater {
+    /// What is kept between runs, saved to `path`.
+    state: UpdateState,
+    path: PathBuf,
+    sender: Sender<Event>,
+    receiver: Receiver<Event>,
+    next_due_check: Instant,
+    checking: bool,
+    /// The last check the user asked for failed.
+    check_failed: bool,
+    /// "Later" was chosen: no banner offer until the next start.
+    dismissed: bool,
+    phase: UpdatePhase,
+    /// The version being downloaded or waiting to be installed.
+    pending: Option<Version>,
+    cancel: Arc<AtomicBool>,
+    projects_requested: bool,
+    project_links: Vec<String>,
+    timer: Timer,
+}
+
+impl Updater {
+    fn save(&self) {
+        // Losing this only means checking again sooner, so a failure stays quiet.
+        let _ = save_update_state(&self.path, &self.state);
+    }
+}
+
+pub type Shared = Rc<RefCell<Updater>>;
+
+/// Wires the banner and the About page, and starts the automatic checks.
+/// `path` is where the update state is kept.
+pub fn start(ui: &MainWindow, path: PathBuf) -> Shared {
+    let (sender, receiver) = channel();
+    let updater = Rc::new(RefCell::new(Updater {
+        state: load_update_state(&path).unwrap_or_default(),
+        path,
+        sender,
+        receiver,
+        next_due_check: Instant::now() + FIRST_CHECK_DELAY,
+        checking: false,
+        check_failed: false,
+        dismissed: false,
+        phase: UpdatePhase::Idle,
+        pending: None,
+        cancel: Arc::default(),
+        projects_requested: false,
+        project_links: Vec::new(),
+        timer: Timer::default(),
+    }));
+    connect(ui, &updater);
+    clean_up();
+    refresh(ui, &updater.borrow());
+
+    let weak = ui.as_weak();
+    let shared = Rc::downgrade(&updater);
+    updater
+        .borrow()
+        .timer
+        .start(TimerMode::Repeated, POLL_INTERVAL, move || {
+            if let (Some(ui), Some(updater)) = (weak.upgrade(), shared.upgrade())
+                && let Ok(mut updater) = updater.try_borrow_mut()
+            {
+                poll(&ui, &mut updater);
+            }
+        });
+    updater
+}
+
+fn connect(ui: &MainWindow, updater: &Shared) {
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    let handler = |action: fn(&MainWindow, &mut Updater)| {
+        let weak = ui.as_weak();
+        let updater = Rc::clone(updater);
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                action(&ui, &mut updater.borrow_mut());
+            }
+        }
+    };
+    ui.on_update_notes(handler(|_, updater| {
+        let _ = open(&release_page_url(
+            REPOSITORY,
+            updater.state.latest_version(),
+        ));
+    }));
+    ui.on_update_manual(handler(|_, updater| {
+        let _ = open(&release_page_url(REPOSITORY, updater.pending));
+    }));
+    ui.on_update_skip(handler(|ui, updater| {
+        if let Some(version) = updater.state.latest_version() {
+            updater.state.skip(version);
+            updater.save();
+        }
+        refresh(ui, updater);
+    }));
+    ui.on_update_later(handler(|ui, updater| {
+        updater.dismissed = true;
+        if updater.phase == UpdatePhase::Failed {
+            updater.phase = UpdatePhase::Idle;
+        }
+        refresh(ui, updater);
+    }));
+    ui.on_update_install(handler(install));
+    ui.on_update_cancel(handler(|_, updater| {
+        updater.cancel.store(true, Ordering::Relaxed);
+    }));
+    ui.on_update_restart(handler(restart));
+    ui.on_check_updates(handler(|ui, updater| check(ui, updater, true)));
+    ui.on_about_opened(handler(load_projects));
+    let weak = ui.as_weak();
+    let shared = Rc::clone(updater);
+    ui.on_auto_check_toggled(move |enabled| {
+        if let Some(ui) = weak.upgrade() {
+            let updater = &mut shared.borrow_mut();
+            updater.state.auto_check = enabled;
+            updater.save();
+            refresh(&ui, updater);
+        }
+    });
+    ui.on_open_link(|link| {
+        let page = match link.as_str() {
+            "releases" => release_page_url(REPOSITORY, None),
+            "issues" => format!("https://github.com/{REPOSITORY}/issues"),
+            "license" => format!("https://github.com/{REPOSITORY}/blob/main/LICENSE"),
+            "all-projects" => ALL_PROJECTS_URL.to_string(),
+            _ => format!("https://github.com/{REPOSITORY}"),
+        };
+        let _ = open(&page);
+    });
+    let shared = Rc::clone(updater);
+    ui.on_project_clicked(move |index| {
+        let updater = shared.borrow();
+        if let Some(link) = usize::try_from(index)
+            .ok()
+            .and_then(|index| updater.project_links.get(index))
+        {
+            let _ = open(link);
+        }
+    });
+}
+
+/// Handles what the background threads found, and starts a due check.
+fn poll(ui: &MainWindow, updater: &mut Updater) {
+    while let Ok(event) = updater.receiver.try_recv() {
+        handle(ui, updater, event);
+    }
+    if Instant::now() >= updater.next_due_check {
+        updater.next_due_check = Instant::now() + DUE_INTERVAL;
+        if !updater.checking && updater.state.check_due(now()) {
+            check(ui, updater, false);
+        }
+    }
+}
+
+fn handle(ui: &MainWindow, updater: &mut Updater, event: Event) {
+    match event {
+        Event::Checked { manual, result } => {
+            updater.checking = false;
+            match result {
+                Ok(manifest) => {
+                    updater.check_failed = false;
+                    let state = &mut updater.state;
+                    match manifest {
+                        Some(manifest) => state.record_check(now(), &manifest),
+                        None => {
+                            state.last_check = Some(now());
+                            state.latest = None;
+                        }
+                    }
+                    updater.save();
+                }
+                // Automatic checks fail quietly and try again later.
+                Err(_) => updater.check_failed = manual,
+            }
+        }
+        Event::Progress(progress) => {
+            if updater.phase == UpdatePhase::Downloading {
+                ui.set_update_progress(progress);
+            }
+            return;
+        }
+        Event::Downloaded(Ok(Some(version))) => {
+            updater.pending = Some(version);
+            updater.phase = UpdatePhase::Ready;
+        }
+        Event::Downloaded(Ok(None)) => updater.phase = UpdatePhase::Idle,
+        Event::Downloaded(Err(failure)) => {
+            let (kind, detail) = match failure {
+                Failure::Signature => (UpdateFailure::Signature, String::new()),
+                Failure::Network => (UpdateFailure::Network, String::new()),
+                Failure::Other(detail) => (UpdateFailure::Other, detail),
+            };
+            ui.set_update_failure(kind);
+            ui.set_update_error(detail.into());
+            updater.phase = UpdatePhase::Failed;
+        }
+        Event::NoDownload(version) => {
+            updater.phase = UpdatePhase::Idle;
+            let _ = open(&release_page_url(REPOSITORY, version));
+        }
+        Event::Projects(projects) => {
+            updater.project_links = projects.iter().map(|(p, _)| p.repo.clone()).collect();
+            let cards: Vec<ProjectCard> = projects
+                .into_iter()
+                .map(|(project, cover)| ProjectCard {
+                    name: project.name.into(),
+                    tagline: project.tagline.into(),
+                    platforms: project.platforms.into(),
+                    cover: cover.map(Image::from_rgba8).unwrap_or_default(),
+                })
+                .collect();
+            ui.set_other_projects(ModelRc::new(VecModel::from(cards)));
+            return;
+        }
+        // The section stays hidden; opening About again tries again.
+        Event::ProjectsFailed => {
+            updater.projects_requested = false;
+            return;
+        }
+    }
+    refresh(ui, updater);
+}
+
+/// Shows the update state on the banner and the About page.
+fn refresh(ui: &MainWindow, updater: &Updater) {
+    let state = &updater.state;
+    let current = current_version();
+    let availability = state.availability(current);
+    let shown = updater
+        .pending
+        .or(availability.version())
+        .map(|version| version.to_string())
+        .unwrap_or_default();
+    ui.set_update_version(shown.into());
+    ui.set_update_phase(updater.phase);
+    ui.set_update_banner(!updater.dismissed && state.should_show_banner(current));
+    ui.set_update_status(if updater.checking {
+        UpdateStatus::Checking
+    } else if updater.check_failed {
+        UpdateStatus::CheckFailed
+    } else if availability != Availability::UpToDate {
+        UpdateStatus::Available
+    } else if state.last_check.is_some() {
+        UpdateStatus::Latest
+    } else {
+        UpdateStatus::Unknown
+    });
+    ui.set_auto_check(state.auto_check);
+    let (day, date, time) = state.last_check.map(last_checked).unwrap_or_default();
+    ui.set_last_check_day(day);
+    ui.set_last_check_date(date.into());
+    ui.set_last_check_time(time.into());
+}
+
+fn check(ui: &MainWindow, updater: &mut Updater, manual: bool) {
+    if updater.checking {
+        return;
+    }
+    updater.checking = true;
+    updater.check_failed = false;
+    let sender = updater.sender.clone();
+    std::thread::spawn(move || {
+        let result = fetch_manifest().map_err(|error| error.to_string());
+        let _ = sender.send(Event::Checked { manual, result });
+    });
+    refresh(ui, updater);
+}
+
+fn fetch_manifest() -> window_warden::Result<Option<Manifest>> {
+    match net::get(&manifest_url(REPOSITORY), MAX_MANIFEST)? {
+        Fetched::Body(body) => Ok(Some(Manifest::parse(&String::from_utf8(body)?)?)),
+        Fetched::NotFound => Ok(None),
+    }
+}
+
+/// Downloads the newest release next to the executable, once it is verified.
+fn install(ui: &MainWindow, updater: &mut Updater) {
+    if matches!(updater.phase, UpdatePhase::Downloading | UpdatePhase::Ready) {
+        return;
+    }
+    updater.phase = UpdatePhase::Downloading;
+    updater.pending = updater.state.latest_version();
+    updater.cancel = Arc::default();
+    ui.set_update_progress(0.0);
+    let sender = updater.sender.clone();
+    let cancel = Arc::clone(&updater.cancel);
+    std::thread::spawn(move || {
+        let event = download(&sender, &cancel);
+        let _ = sender.send(event);
+    });
+    refresh(ui, updater);
+}
+
+fn download(sender: &Sender<Event>, cancel: &AtomicBool) -> Event {
+    let manifest = match fetch_manifest() {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Event::Downloaded(Err(Failure::other("latest.json was not found"))),
+        Err(_) => return Event::Downloaded(Err(Failure::Network)),
+    };
+    let asset = match installable(&manifest, current_version()) {
+        Ok(asset) => asset,
+        Err(Unavailable::NoAsset) => return Event::NoDownload(manifest.version()),
+        Err(Unavailable::NotNewer) => return Event::Downloaded(Ok(None)),
+        Err(Unavailable::Elsewhere(url)) => {
+            return Event::Downloaded(Err(Failure::other(format!("unexpected download {url}"))));
+        }
+    };
+    let progress = |fraction| {
+        let _ = sender.send(Event::Progress(fraction));
+    };
+    let data = match net::download(&asset.url, MAX_DOWNLOAD, progress, || {
+        cancel.load(Ordering::Relaxed)
+    }) {
+        Ok(Some(data)) => data,
+        Ok(None) => return Event::Downloaded(Ok(None)),
+        Err(_) => return Event::Downloaded(Err(Failure::Network)),
+    };
+    if let Err(error) = asset.verify(&data, keys::ALL) {
+        return Event::Downloaded(Err(match error {
+            zoo_update::Error::Signature | zoo_update::Error::SignatureFormat => Failure::Signature,
+            error => Failure::other(error),
+        }));
+    }
+    let saved = std::env::current_exe()
+        .map(|executable| pending_executable(&executable))
+        .and_then(|pending| std::fs::write(pending, &data));
+    Event::Downloaded(saved.map(|()| manifest.version()).map_err(Failure::other))
+}
+
+/// Swaps the download in and starts it; it waits for this process to exit.
+fn restart(ui: &MainWindow, updater: &mut Updater) {
+    let result = (|| -> window_warden::Result<()> {
+        let executable = std::env::current_exe()?;
+        install_pending(&executable)?;
+        std::process::Command::new(&executable)
+            .arg(UPDATED_ARG)
+            .spawn()?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            updater.phase = UpdatePhase::Idle;
+            let _ = slint::quit_event_loop();
+        }
+        Err(error) => {
+            ui.set_update_failure(UpdateFailure::Other);
+            ui.set_update_error(error.to_string().into());
+            updater.phase = UpdatePhase::Failed;
+            refresh(ui, updater);
+        }
+    }
+}
+
+/// On the way out, puts a downloaded update in place for the next start.
+pub fn finish(updater: &Updater) {
+    if updater.phase == UpdatePhase::Ready
+        && let Ok(executable) = std::env::current_exe()
+    {
+        let _ = install_pending(&executable);
+    }
+}
+
+/// Removes what an earlier update left behind: the replaced executable once
+/// its process has exited, and a download that was never installed.
+fn clean_up() {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::fs::remove_file(pending_executable(&executable));
+    let old = old_executable(&executable);
+    if !old.exists() {
+        return;
+    }
+    std::thread::spawn(move || remove_when_free(&old));
+}
+
+fn remove_when_free(path: &Path) {
+    for _ in 0..40 {
+        if std::fs::remove_file(path).is_ok() || !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn load_projects(ui: &MainWindow, updater: &mut Updater) {
+    if updater.projects_requested {
+        return;
+    }
+    updater.projects_requested = true;
+    let language = match ui.get_language_index() {
+        1 => Language::English,
+        2 => Language::TraditionalChinese,
+        _ => Language::System,
+    };
+    let translation = language.translation(sys_locale::get_locale().as_deref());
+    let locale = if translation.is_empty() {
+        "en"
+    } else {
+        "zh-TW"
+    };
+    let sender = updater.sender.clone();
+    std::thread::spawn(move || {
+        let event = match fetch_projects(locale) {
+            Ok(projects) => Event::Projects(projects),
+            Err(_) => Event::ProjectsFailed,
+        };
+        let _ = sender.send(event);
+    });
+}
+
+type Covered = Vec<(Project, Option<SharedPixelBuffer<Rgba8Pixel>>)>;
+
+fn fetch_projects(locale: &str) -> window_warden::Result<Covered> {
+    let Fetched::Body(body) = net::get(PROJECTS_URL, MAX_MANIFEST)? else {
+        return Err("the project list was not found".into());
+    };
+    let projects = parse_projects(&String::from_utf8(body)?, locale)?;
+    Ok(projects
+        .into_iter()
+        .map(|project| {
+            // A missing cover leaves an empty frame, not a missing project.
+            let cover = project.cover.as_deref().and_then(|url| cover(url).ok());
+            (project, cover)
+        })
+        .collect())
+}
+
+fn cover(url: &str) -> window_warden::Result<SharedPixelBuffer<Rgba8Pixel>> {
+    let Fetched::Body(body) = net::get(url, MAX_COVER)? else {
+        return Err("the cover was not found".into());
+    };
+    let image = image::load_from_memory(&body)?
+        .resize_to_fill(
+            COVER_SIZE.0,
+            COVER_SIZE.1,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    Ok(SharedPixelBuffer::clone_from_slice(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+    ))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// When `unix` was in local time: 0 today, 1 yesterday or 2 earlier, with the
+/// date and the 24-hour time.
+fn last_checked(unix: u64) -> (i32, String, String) {
+    let Some(then) = local_time(unix) else {
+        return Default::default();
+    };
+    let mut today: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut today) };
+    let day = match day_number(&today) - day_number(&then) {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    (
+        day,
+        format!("{}-{:02}-{:02}", then.wYear, then.wMonth, then.wDay),
+        format!("{:02}:{:02}", then.wHour, then.wMinute),
+    )
+}
+
+fn local_time(unix: u64) -> Option<SYSTEMTIME> {
+    // FILETIME counts 100 ns steps from 1601.
+    let ticks = (unix + 11_644_473_600) * 10_000_000;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        (FileTimeToSystemTime(&file_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0)
+            .then_some(local)
+    }
+}
+
+/// Days since the start of the calendar, to tell today from yesterday.
+fn day_number(time: &SYSTEMTIME) -> i64 {
+    let (year, month, day) = (
+        i64::from(time.wYear),
+        i64::from(time.wMonth),
+        i64::from(time.wDay),
+    );
+    // Days from civil, counting March as the first month.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    era * 146_097 + of_cycle
+}

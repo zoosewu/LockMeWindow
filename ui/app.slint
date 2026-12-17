@@ -8,8 +8,9 @@ import {
     TabWidget,
 } from "std-widgets.slint";
 import { Tray } from "tray.slint";
+import { About, LaterButton, ProjectCard, UpdateActions, UpdateFailure, UpdatePhase, UpdateProgress, UpdateStatus } from "about.slint";
 
-export { Tray }
+export { Tray, ProjectCard, UpdateFailure, UpdatePhase, UpdateStatus }
 
 export enum PromptKind {
     closed,
@@ -44,7 +45,14 @@ export struct ManagedEntry {
 }
 
 export component MainWindow inherits Window {
-    title: "WindowWarden";
+    // Loads the author's other projects the first time About is shown.
+    changed tab => {
+        if self.tab == 2 {
+            self.about-opened();
+        }
+    }
+
+    title: "Window Warden";
     icon: @image-url("../assets/window-warden.png");
     preferred-width: 780px;
     preferred-height: 780px;
@@ -72,6 +80,25 @@ export component MainWindow inherits Window {
     in-out property <int> running-current: -1;
     in-out property <string> running-search;
 
+    in property <string> version;
+    // The newest version found, without the leading v.
+    in property <string> update-version;
+    // Whether the banner offers update-version.
+    in property <bool> update-banner;
+    in property <UpdatePhase> update-phase;
+    in property <float> update-progress;
+    in property <UpdateFailure> update-failure;
+    in property <string> update-error;
+    in property <UpdateStatus> update-status;
+    // When updates were last checked: day 0 today, 1 yesterday, 2 on date.
+    in property <int> last-check-day;
+    in property <string> last-check-date;
+    in property <string> last-check-time;
+    in-out property <bool> auto-check: true;
+    in property <[ProjectCard]> other-projects;
+    // The open tab: 0 applications, 1 settings, 2 about.
+    in-out property <int> tab;
+
     in-out property <PromptKind> prompt: PromptKind.closed;
     in property <string> prompt-detail;
 
@@ -91,6 +118,41 @@ export component MainWindow inherits Window {
     callback reset-config-folder();
     callback import-settings();
     callback export-settings();
+    callback update-notes();
+    callback update-skip();
+    callback update-install();
+    callback update-later();
+    callback update-cancel();
+    callback update-restart();
+    callback update-manual();
+    callback check-updates();
+    callback auto-check-toggled(enabled: bool);
+    callback about-opened();
+    callback open-link(link: string);
+    callback project-clicked(index: int);
+
+    pure function update-reason() -> string {
+        if root.update-failure == UpdateFailure.signature {
+            return @tr("the signature didn't match");
+        }
+        if root.update-failure == UpdateFailure.network {
+            return @tr("couldn't connect");
+        }
+        return root.update-error;
+    }
+
+    pure function last-checked() -> string {
+        if root.last-check-time == "" {
+            return "";
+        }
+        if root.last-check-day == 0 {
+            return @tr("Last checked: {}", @tr("today {}", root.last-check-time));
+        }
+        if root.last-check-day == 1 {
+            return @tr("Last checked: {}", @tr("yesterday {}", root.last-check-time));
+        }
+        return @tr("Last checked: {}", root.last-check-date + " " + root.last-check-time);
+    }
 
     property <length> running-row-height: 44px;
 
@@ -188,8 +250,9 @@ export component MainWindow inherits Window {
         padding: 12px;
         spacing: 8px;
 
-        TabWidget {
+        tabs := TabWidget {
             vertical-stretch: 1;
+            current-index <=> root.tab;
 
             Tab {
                 title: @tr("Applications");
@@ -396,12 +459,125 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+
+            Tab {
+                title: @tr("About");
+
+                About {
+                    version: root.version;
+                    update-version: root.update-version;
+                    phase: root.update-phase;
+                    progress: root.update-progress;
+                    reason: root.update-reason();
+                    status: root.update-status;
+                    last-checked: root.last-checked();
+                    auto-check <=> root.auto-check;
+                    projects: root.other-projects;
+                    check => {
+                        root.check-updates();
+                    }
+                    notes => {
+                        root.update-notes();
+                    }
+                    install => {
+                        root.update-install();
+                    }
+                    cancel => {
+                        root.update-cancel();
+                    }
+                    restart => {
+                        root.update-restart();
+                    }
+                    manual => {
+                        root.update-manual();
+                    }
+                    auto-check-toggled(enabled) => {
+                        root.auto-check-toggled(enabled);
+                    }
+                    open-link(link) => {
+                        root.open-link(link);
+                    }
+                    project-clicked(index) => {
+                        root.project-clicked(index);
+                    }
+                }
+            }
         }
 
         Text {
             text: root.locked ? @tr("Cursor: locked to {}", root.locked-name) : @tr("Cursor: unlocked");
             color: Palette.foreground;
             overflow: elide;
+        }
+    }
+
+    // Floats over the bottom right of the tabs so nothing else moves.
+    if root.update-banner || root.update-phase != UpdatePhase.idle: Rectangle {
+        width: min(banner-layout.preferred-width, tabs.width - 32px);
+        height: banner-layout.preferred-height;
+        x: tabs.x + tabs.width - self.width - 16px;
+        y: tabs.y + tabs.height - self.height - 16px;
+        background: Palette.alternate-background;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #00000060;
+        border-color: root.update-phase == UpdatePhase.failed ? #e03030 : Palette.accent-background;
+        border-width: 1px;
+        border-radius: 4px;
+
+        banner-layout := HorizontalLayout {
+            padding: 8px;
+            padding-left: 12px;
+            spacing: 8px;
+
+            UpdateProgress {
+                phase: root.update-phase;
+                version: root.update-version;
+                progress: root.update-progress;
+                reason: root.update-reason();
+                horizontal-stretch: 1;
+            }
+
+            if root.update-phase == UpdatePhase.idle: Button {
+                text: @tr("Release notes");
+                clicked => {
+                    root.update-notes();
+                }
+            }
+
+            if root.update-phase == UpdatePhase.idle: Button {
+                text: @tr("Skip this version");
+                clicked => {
+                    root.update-skip();
+                }
+            }
+
+            if root.update-phase == UpdatePhase.idle: Button {
+                text: @tr("Update");
+                primary: true;
+                clicked => {
+                    root.update-install();
+                }
+            }
+
+            if root.update-phase != UpdatePhase.idle: UpdateActions {
+                phase: root.update-phase;
+                cancel => {
+                    root.update-cancel();
+                }
+                restart => {
+                    root.update-restart();
+                }
+                manual => {
+                    root.update-manual();
+                }
+            }
+
+            if root.update-phase == UpdatePhase.idle || root.update-phase == UpdatePhase.failed: LaterButton {
+                clicked => {
+                    root.update-later();
+                }
+            }
         }
     }
 

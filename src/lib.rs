@@ -16,7 +16,13 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, SW_SHOWNORMAL};
+use zoo_update::UpdateState;
+
+pub mod net;
+pub mod projects;
+pub mod update;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -210,6 +216,7 @@ pub fn migrate_config(legacy_dir: &Path, config_dir: &Path) -> Result<bool> {
 }
 
 pub const MUTED_FILE_NAME: &str = "muted.json";
+pub const UPDATE_FILE_NAME: &str = "update.json";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSession {
@@ -348,6 +355,38 @@ impl BackgroundMute {
             }
         }
         self.overridden.retain(|key| live.contains(key.as_str()));
+    }
+}
+
+/// The update check's state (zoo-release docs/UPDATE.md section 6). It lives
+/// beside the settings but is not part of them, so exports leave it out.
+pub fn load_update_state(path: &Path) -> Result<UpdateState> {
+    load_json(path)
+}
+
+pub fn save_update_state(path: &Path, state: &UpdateState) -> Result<()> {
+    save_json(path, state)
+}
+
+/// Opens a web page in the default browser.
+pub fn open(target: &str) -> Result<()> {
+    let target = wide(target);
+    let verb = wide("open");
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Values above 32 mean success.
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().into())
     }
 }
 
@@ -612,6 +651,26 @@ mod tests {
 
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_state_defaults_to_checking_and_round_trips() {
+        let path =
+            std::env::temp_dir().join(format!("window-warden-update-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let fresh = load_update_state(&path).unwrap();
+        assert!(fresh.auto_check);
+        assert_eq!(fresh.last_check, None);
+
+        let state = UpdateState {
+            last_check: Some(1_800_000_000),
+            latest: Some("0.7.0".into()),
+            skipped: Some("0.7".into()),
+            auto_check: false,
+        };
+        save_update_state(&path, &state).unwrap();
+        assert_eq!(load_update_state(&path).unwrap(), state);
         std::fs::remove_file(path).unwrap();
     }
 

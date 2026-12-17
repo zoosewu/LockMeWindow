@@ -10,8 +10,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("assets/window-warden.ico")
-            .set("ProductName", "WindowWarden")
-            .set("FileDescription", "WindowWarden")
+            .set("ProductName", "Window Warden")
+            .set("FileDescription", "Window Warden")
             .set("CompanyName", "zoosewu")
             .set(
                 "LegalCopyright",
