@@ -48,5 +48,4 @@ jobs:
       name: Window Warden
       platforms: '{"windows-x86_64": "window-warden.exe"}'
       notes-language: en
-      publish: false
     secrets: inherit
