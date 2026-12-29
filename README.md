@@ -26,6 +26,8 @@ Download `window-warden.exe` from the [latest release](https://github.com/zoosew
    - **Mute in background** mutes the application whenever another window is in the foreground, and restores its sound when it comes back. A mute you set yourself in the volume mixer is left as it is.
 
    Then select **Save**. Use **Refresh** to rescan running applications.
+
+   If you would rather point at the window, hold **Drag to pick**, drag onto it and let go. WindowWarden moves behind the other windows while you drag, and the window under the pointer is outlined. Press Esc or right-click to cancel.
 3. Select an entry to **Edit…** or **Remove** it, or double-click it to edit. Both ask for confirmation.
 4. On the **Settings** tab:
    - Enable **Start with Windows** to launch Window Warden in the tray when you sign in.

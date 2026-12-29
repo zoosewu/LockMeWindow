@@ -4,6 +4,7 @@
 mod app;
 mod audio;
 mod lock;
+mod picker;
 mod processes;
 mod updater;
 

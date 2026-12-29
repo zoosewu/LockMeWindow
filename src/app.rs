@@ -1,7 +1,9 @@
 use crate::audio::AudioSessions;
 use crate::lock::{CursorLock, LockStatus};
+use crate::picker::{Drag, Picker};
 use crate::processes::{
-    ProcessChoice, enumerate_processes, file_icon, foreground_identity, product_name,
+    ProcessChoice, enumerate_processes, file_icon, foreground_identity, process_identity,
+    product_name,
 };
 use crate::updater;
 use crate::{MainWindow, ManagedEntry, PromptKind, RunningApp, Tray};
@@ -52,6 +54,8 @@ struct State {
     executables: HashMap<PathBuf, Executable>,
     // The display name the editor filled in itself, which a later pick may replace.
     suggested_name: Option<String>,
+    // Set while the user drags the crosshair.
+    picker: Option<Picker>,
     editing: Option<usize>,
     pending_edit: Option<ManagedApplication>,
     pending_remove: Option<usize>,
@@ -154,6 +158,7 @@ pub fn run(start_minimized: bool, show_event: NamedEvent) -> Result<()> {
         shown: Vec::new(),
         executables: HashMap::new(),
         suggested_name: None,
+        picker: None,
         editing: None,
         pending_edit: None,
         pending_remove: None,
@@ -294,6 +299,7 @@ fn connect(ui: &MainWindow, state: &Shared) {
         text
     );
     on!(ui, state, on_refresh_running, refresh_running_clicked);
+    on!(ui, state, on_pick_started, pick_started);
     on!(ui, state, on_editor_saved, editor_saved);
     on!(ui, state, on_prompt_accepted, prompt_accepted, kind);
     on!(ui, state, on_prompt_alternate, prompt_alternate, kind);
@@ -324,6 +330,7 @@ fn reconcile(ui: &slint::Weak<MainWindow>, state: &Shared) {
         return;
     };
     let state = &mut *state;
+    poll_picker(&ui, state);
     let status = state.lock.reconcile(&state.settings.apps);
     if status != state.status {
         set_status(&ui, &status);
@@ -524,12 +531,56 @@ fn running_selected(ui: &MainWindow, state: &Shared, index: i32) {
         return;
     };
     ui.set_editor_identity(app.choice.identity().into());
-    // Suggest the product name, but never replace a name the user typed.
+    let name = app.name.clone();
+    suggest_name(ui, &mut state, name);
+}
+
+// Suggests the product name, but never replaces a name the user typed.
+fn suggest_name(ui: &MainWindow, state: &mut State, name: String) {
     let typed = ui.get_editor_name().trim().to_string();
     if typed.is_empty() || state.suggested_name.as_deref() == Some(typed.as_str()) {
-        let name = app.name.clone();
         ui.set_editor_name(name.as_str().into());
         state.suggested_name = Some(name);
+    }
+}
+
+fn pick_started(ui: &MainWindow, state: &Shared) {
+    if let Some(window) = native_window(ui) {
+        state.borrow_mut().picker = Picker::start(window);
+    }
+}
+
+fn poll_picker(ui: &MainWindow, state: &mut State) {
+    let Some(picker) = &mut state.picker else {
+        return;
+    };
+    let drag = picker.poll();
+    if matches!(drag, Drag::Held) {
+        return;
+    }
+    // Dropping the picker brings the window back.
+    state.picker = None;
+    if let Drag::Picked(pid) = drag
+        && ui.get_editor_open()
+    {
+        picked(ui, state, pid);
+    }
+}
+
+// Same result as selecting the application in the list, which is refreshed
+// first because the window may have opened after the dialog did.
+fn picked(ui: &MainWindow, state: &mut State, pid: u32) {
+    let Some(process) = (unsafe { process_identity(pid) }) else {
+        return;
+    };
+    let identity = process.identity();
+    ui.set_running_search("".into());
+    ui.set_editor_identity(identity.as_str().into());
+    refresh_running(ui, state);
+    if let Some(row) = usize::try_from(ui.get_running_current()).ok()
+        && let Some(&index) = state.shown.get(row)
+    {
+        suggest_name(ui, state, state.running[index].name.clone());
     }
 }
 
@@ -819,10 +870,15 @@ fn show_prompt(ui: &MainWindow, kind: PromptKind, detail: &str) {
 fn show_window(ui: &MainWindow) {
     let _ = ui.show();
     ui.window().set_minimized(false);
-    if let Ok(handle) = ui.window().window_handle().window_handle()
-        && let RawWindowHandle::Win32(handle) = handle.as_raw()
-    {
-        unsafe { SetForegroundWindow(handle.hwnd.get() as HWND) };
+    if let Some(window) = native_window(ui) {
+        unsafe { SetForegroundWindow(window) };
+    }
+}
+
+fn native_window(ui: &MainWindow) -> Option<HWND> {
+    match ui.window().window_handle().window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+        _ => None,
     }
 }
 
